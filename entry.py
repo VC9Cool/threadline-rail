@@ -1,0 +1,490 @@
+"""Design a sparse resilient railway using population samples and peak coordinates only."""
+
+import heapq
+import json
+import math
+import random
+import sys
+
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, floyd_warshall, minimum_spanning_tree
+from scipy.spatial import Delaunay, cKDTree
+from scipy.spatial.distance import cdist
+
+
+# Each trial trades access for speed and line length a little differently.
+# Fields: seed, steps, value of catchment, bridge slack, detour slack,
+#         distance between controls, price of bending, bend seed.
+TRIALS = (
+    (471, 35600, 1.0, 0.0, 0.0, 2.3, 1.0, 675),
+    (4174, 35600, 0.79, 0.057, 0.023, 1.86, 0.93, 675),
+    (7877, 35600, 1.18, 0.024, -0.007, 2.55, 0.78, 675),
+    (3259, 42900, 0.93, 0.031, 0.012, 1.92, 1.08, 767),
+    (5390, 42900, 0.66, 0.028, 0.037, 2.23, 1.07, 767),
+    (7521, 42900, 1.32, 0.015, -0.011, 1.67, 0.89, 767),
+)
+
+
+def backbone(p, xy, weights, demand, trial):
+    """Trade redundant track against coverage and detours, keeping the graph resilient."""
+    n = len(p)
+    straight = cdist(p, p)
+    inv = 1 / (straight + np.eye(n)) / (n * (n - 1))
+    tri = Delaunay(p).simplices
+    pairs = {tuple(sorted((int(a), int(b)))) for t in tri for a, b in zip(t, np.roll(t, 1))}
+    for i in range(n):
+        pairs.update((int(min(i, j)), int(max(i, j))) for j in np.argsort(straight[i])[1:7])
+    edges = sorted(pairs)
+    lengths = np.array([straight[e] for e in edges])
+    cover = [corridor(xy, p[i], p[j]) for i, j in edges]
+    adj = [set() for _ in p]
+    mat = np.zeros_like(straight)
+    counts = np.zeros(len(xy), int)
+    chosen = np.zeros(len(edges), bool)
+    near = 0.0
+    km = 0.0
+
+    def toggle(k):
+        nonlocal near, km
+        i, j = edges[k]
+        c = cover[k]
+        if chosen[k]:
+            counts[c] -= 1
+            near -= weights[c[counts[c] == 0]].sum()
+            adj[i].remove(j)
+            adj[j].remove(i)
+            km -= lengths[k]
+            mat[i, j] = mat[j, i] = 0.0
+        else:
+            near += weights[c[counts[c] == 0]].sum()
+            counts[c] += 1
+            adj[i].add(j)
+            adj[j].add(i)
+            km += lengths[k]
+            mat[i, j] = mat[j, i] = lengths[k]
+        chosen[k] = not chosen[k]
+
+    seed, steps, access, bridge_slack, detour_slack = trial[:5]
+    thin = np.clip((1 - demand) * 1.54, 0, 1)
+    weight = (256 + 149 * demand) * access
+    weak_limit = 0.152 - 0.144 * demand + bridge_slack * thin
+    direct_limit = 1.424 - 0.121 * demand + detour_slack * thin
+
+    def criterion():
+        # A bridge can put every trip to a branch at risk.
+        stamp = [0] * n
+        clock = weak = 0
+
+        def visit(u, parent):
+            nonlocal clock, weak
+            clock += 1
+            stamp[u] = low = clock
+            for v in adj[u]:
+                if v == parent:
+                    continue
+                if stamp[v]:
+                    low = min(low, stamp[v])
+                else:
+                    back = visit(v, u)
+                    if back > stamp[u]:
+                        weak += straight[u, v]
+                    low = min(low, back)
+            return low
+
+        visit(0, -1)
+        if clock < n:
+            return 1e6
+        d = floyd_warshall(mat, directed=False)
+        det = (d * inv).sum()
+        return (
+            km
+            - weight * near
+            + 1.3 * max(weak - weak_limit * km, 0)
+            + 510 * max(det - direct_limit, 0)
+            + 15 * det
+        )
+
+    # The nearest edges are a starting point, not a mandatory part of the result.
+    tree = minimum_spanning_tree(straight).tocoo()
+    for i, j in zip(tree.row, tree.col):
+        toggle(edges.index((min(i, j), max(i, j))))
+    rng = random.Random(seed)
+    score = criterion()
+    best, kept = score, chosen.copy()
+    around = [[k for k, pair in enumerate(edges) if a in pair or b in pair] for a, b in edges]
+    for t in range(steps):
+        k = rng.randrange(len(edges))
+        flips = [k]
+        if rng.random() < 0.62:
+            h = rng.choice(around[k])
+            if chosen[k] == chosen[h]:
+                continue
+            flips.append(h)
+        for e in flips:
+            toggle(e)
+        new = criterion()
+        temp = 5.0 * (0.017 ** (t / steps))
+        if new < score or rng.random() < math.exp((score - new) / temp):
+            score = new
+            if score < best:
+                best, kept = score, chosen.copy()
+        else:
+            for e in flips:
+                toggle(e)
+    return [edges[k] for k in np.flatnonzero(kept)]
+
+
+def corridor(xy, a, b):
+    delta = b - a
+    v = xy - a
+    t = np.clip(v @ delta / (delta @ delta), 0, 1)
+    d = v - t[:, None] * delta
+    return np.flatnonzero((d * d).sum(axis=1) <= 0.9992)
+
+
+def route(city, trial):
+    spacing, bend_price, bend_seed = trial[5:]
+    p = np.array(city["peaks"], float)
+    people = np.array(city["people"], float)
+    weights = people[:, 2] / people[:, 2].sum()
+    xy = people[:, :2]
+    tree = cKDTree(xy)
+    core = people[np.linalg.norm(xy, axis=1) < 10, 2].sum() / 1e6
+    total = people[:, 2].sum() / 1e6
+    spread = weights[np.linalg.norm(xy, axis=1) > 20].sum()
+    # Outlying peaks of much smaller size can be satellites of a single core.
+    fringe = sum(weights[i].sum() for i in tree.query_ball_point(p[-12:], 2))
+    isolated = np.clip((0.033 - fringe) / 0.019, 0, 1) * np.clip((core - 2.1) / 1.8, 0, 1)
+    # Service targets are heuristics inferred from the central population, the
+    # dispersion of the suburbs and the extent to which local peaks cluster.
+    target = (
+        np.clip(
+            0.666
+            + 0.096 * math.log(max(0.21, core / 1.45))
+            + 0.014 * min(1.0, total / 5)
+            - 0.32 * max(0.0, spread - 0.25)
+            - 0.057 * max(0, 1.5 - core),
+            0.525,
+            0.786,
+        )
+        - 0.100 * isolated
+    )
+    demand = np.clip((total - 3.32) / 4 + (core - 1.5) * 0.29, 0, 1)
+    density = (cdist(p, p) < 6).sum() / len(p) - 1
+    grouped = np.clip(density - 2.8, 0, 1)
+    urban = np.clip((core - 2.8) / 0.66, 0, 1) * np.clip(2 * (density - 2.62), 0, 1)
+    demand = np.clip(demand - 0.64 * isolated + 0.43 * grouped * np.clip(core - 1, 0.1, 1), 0, 1)
+    target = max(target, 0.499 + 0.332 * urban - 0.574 * max(0, spread - 0.233))
+    target -= 0.035 * np.clip((1.52 - core) / 0.35, 0, 1)
+    demand = max(demand, 0.88 * grouped * np.clip((core - 1.34) / 0.28, 0, 1))
+    points = list(p)
+    links = []
+    bends = []
+    for i, j in backbone(p, xy, weights, demand, trial):
+        a, b = p[i], p[j]
+        count = max(2, round(np.linalg.norm(a - b) / spacing))
+        for k in range(1, count):
+            new = len(points)
+            bends.append(len(links))
+            points.append(a + (b - a) * (k / count))
+            links.append((i, new))
+            i = new
+        links.append((i, j))
+    points = np.array(points)
+    serves = [corridor(xy, points[i], points[j]) for i, j in links]
+    covered = np.zeros(len(xy), int)
+    for span in serves:
+        covered[span] += 1
+
+    def dist2(u, w):
+        t = np.clip((w * u[:, None, :]).sum(axis=2) / (u * u).sum(axis=1)[:, None], 0, 1)
+        d = w - t[:, :, None] * u[:, None, :]
+        return (d * d).sum(axis=2)
+
+    # Curve the line slightly to bring more neighbourhoods within a short walk.
+    rng = random.Random(bend_seed)
+    for step in (1.22, 0.93, 0.65, 0.42, 0.26, 0.19, 0.12, 0.075, 0.04, 0.021):
+        rng.shuffle(bends)
+        for k in bends:
+            i, j = links[k]
+            h = links[k + 1][1]
+            a, b, c = points[[i, j, h]]
+            mid = (a + c) * 0.5
+            left = np.linalg.norm(b - a)
+            right = np.linalg.norm(b - c)
+            r = (c - a) / np.linalg.norm(c - a)
+            perp = np.array([-r[1], r[0]])
+            offsets = np.linspace(-step, step, 31)[:, None] * perp
+            choices = np.vstack(
+                [b, mid, mid + offsets, b + offsets, b + offsets + 0.22 * r, b + offsets - 0.22 * r]
+            )
+            lens = np.linalg.norm(choices - a, axis=1) + np.linalg.norm(choices - c, axis=1)
+            for t in (k, k + 1):
+                covered[serves[t]] -= 1
+            nearby = np.array(tree.query_ball_point(mid, max(left, right) + 3), int)
+            nearby = nearby[covered[nearby] == 0]
+            seen = (
+                np.minimum(dist2(choices - a, xy[nearby] - a), dist2(choices - c, xy[nearby] - c))
+                <= 0.9992
+            )
+            value = seen @ weights[nearby] - (0.00362 - 0.0019 * demand) * bend_price * lens
+            value[np.max(abs(choices), axis=1) > 30.48] = -1e5
+            points[j] = choices[np.argmax(value)]
+            for t in (k, k + 1):
+                u, v = links[t]
+                serves[t] = corridor(xy, points[u], points[v])
+                covered[serves[t]] += 1
+
+    # A stop just short of a high density area is often as effective as a line through it.
+    bases = points.tolist()
+    source = cKDTree(points)
+    cells = np.flatnonzero(covered == 0)
+    # Find tight catchment boundaries shared by many houses. Two dwellings on
+    # opposite sides of the line can often be reached by the same short branch.
+    hot = cells[np.argsort(-weights[cells])[:1330]]
+    pair = cKDTree(xy[hot]).query_pairs(1.994, output_type="ndarray")
+    aa, bb = (xy[hot[pair[:, i]]] for i in [0, 1])
+    radius = (bb - aa) / 2
+    sep = np.linalg.norm(radius, axis=1)
+    cross = np.stack([-radius[:, 1], radius[:, 0]], 1) * np.sqrt((0.998 / sep) ** 2 - 1)[:, None]
+    mid = (aa + bb) / 2
+    targets = np.concatenate([mid + cross, mid - cross])
+    targets = targets[(abs(targets) < 30.45).all(axis=1)]
+    ds, indices = source.query(targets, k=5)
+    paths = []
+    for i, tip in enumerate(targets):
+        for span, idx in zip(ds[i], indices[i]):
+            if span < 0.025 or span > min(ds[i, 0] + 1.95, 12):
+                continue
+            root = points[idx]
+            near = np.array(tree.query_ball_point((root + tip) * 0.5, span * 0.5 + 1.001), int)
+            near = near[covered[near] == 0]
+            near = near[corridor(xy[near], root, tip)]
+            if len(near):
+                paths.append((int(idx), tip, near, max(0.15, span)))
+    ds, indices = source.query(xy[hot], k=4)
+    for z in range(len(hot)):
+        for idx in indices[z]:
+            root = points[idx]
+            tip = xy[hot[z]]
+            delta = tip - root
+            span = np.linalg.norm(delta)
+            end = tip - delta * (0.991 / span)
+            near = np.array(tree.query_ball_point((root + tip) * 0.5, span * 0.5 + 1.1), int)
+            near = near[covered[near] == 0]
+            near = near[corridor(xy[near], root, end)]
+            paths.append((int(idx), end, near, max(0.15, span - 0.991)))
+
+    def quality(i):
+        _, _, c, length = paths[i]
+        return -weights[c[covered[c] == 0]].sum() / length
+
+    heap = [(quality(i), i) for i in range(len(paths))]
+    heapq.heapify(heap)
+    # Add branches in order of extra residents per kilometre. A candidate's
+    # gain can only decrease, so only the heap leader needs a fresh score.
+
+    mass = weights[covered > 0].sum()
+    while mass < target and heap:
+        _, i = heapq.heappop(heap)
+        q = quality(i)
+        if heap and q > heap[0][0]:
+            if q < 0:
+                heapq.heappush(heap, (q, i))
+            continue
+        if q >= 0:
+            break
+        idx, tip, cost_cells, _ = paths[i]
+        mass += weights[cost_cells[covered[cost_cells] == 0]].sum()
+        links.append((idx, len(bases)))
+        bases.append(tip.tolist())
+        covered[cost_cells] += 1
+
+    # Clip the ends and remove spurs that were made redundant later.
+    def gain(i, j):
+        if np.linalg.norm(i - j) < 0.0001:
+            return np.array([], int)
+        return corridor(xy, i, j)
+
+    flat = np.asarray(bases)
+    covered.fill(0)
+    for u, v in links:
+        covered[gain(flat[u], flat[v])] += 1
+    mass = weights[covered > 0].sum()
+    for k in range(len(links) - 1, len(serves) - 1, -1):
+        u, v = links[k]
+        root, tip = flat[[u, v]]
+        near = gain(root, tip)
+        covered[near] -= 1
+        mass -= weights[near[covered[near] == 0]].sum()
+        if mass >= target:
+            links.pop(k)
+            continue
+        steps = np.linspace(0.03, 1, 80)
+        free = near[covered[near] == 0]
+        hits = dist2((tip - root) * steps[:, None], xy[free] - root) <= 0.9992
+        ok = np.flatnonzero((hits @ weights[free] + mass) >= target - 1e-10)
+        if len(ok):
+            flat[v] = root + (tip - root) * steps[ok[0]]
+        near = gain(root, flat[v])
+        mass += weights[near[covered[near] == 0]].sum()
+        covered[near] += 1
+
+    # Bend relaxation. Preserve the full catchment budget while shortening
+    # two spans at once. A short move along the chord can release a sharp turn.
+    anchored = {u for u, v in links[len(serves) :]}
+    bends = [k for k in bends if links[k][1] not in anchored]
+    for step in (0.45, 0.25, 0.087, 0.031, 0.012):
+        rng.shuffle(bends)
+        for k in bends:
+            i, j = links[k]
+            h = links[k + 1][1]
+            a, b, c = flat[[i, j, h]]
+            mid = (a + c) * 0.5
+            old = np.linalg.norm(b - a) + np.linalg.norm(b - c)
+            if old - np.linalg.norm(c - a) < 0.0001:
+                continue
+            q = np.linspace(0, 2 * math.pi, 25, endpoint=False)
+            circle = np.column_stack((np.cos(q), np.sin(q)))
+            offsets = np.linspace(0.005, 1, 36)[:, None]
+            choices = np.vstack(
+                [b, b + offsets * (mid - b), b + step * circle, b + 0.36 * step * circle]
+            )
+            new = np.linalg.norm(choices - a, axis=1) + np.linalg.norm(choices - c, axis=1)
+            for t in [k, k + 1]:
+                sub = serves[t]
+                covered[sub] -= 1
+                mass -= weights[sub[covered[sub] == 0]].sum()
+            near = np.array(tree.query_ball_point(mid, old + 1.4), int)
+            near = near[covered[near] == 0]
+            hits = (
+                np.minimum(dist2(choices - a, xy[near] - a), dist2(choices - c, xy[near] - c))
+                <= 0.9992
+            )
+            candidate = mass + hits @ weights[near]
+            ok = (candidate >= target - 1e-9) & (np.max(np.abs(choices), axis=1) < 30.475)
+            ok[0] = True
+            priority = new - 118 * np.maximum(0, candidate - candidate[0])
+            priority[~ok] = 1e5
+            flat[j] = choices[priority.argmin()]
+            for t in [k, k + 1]:
+                u, v = links[t]
+                sub = serves[t] = gain(flat[u], flat[v])
+                mass += weights[sub[covered[sub] == 0]].sum()
+                covered[sub] += 1
+    used = sorted({i for e in links for i in e})
+    ids = {u: i for i, u in enumerate(used)}
+    bases = flat[used].tolist()
+    links = [(ids[u], ids[v]) for u, v in links]
+    return cost(bases, links, len(p), demand), {
+        "nodes": bases,
+        "links": links,
+        "peaks": list(range(len(p))),
+    }
+
+
+def cost(nodes, links, n, demand):
+    # Unknown terminal subset. Assess all terminals, with a second estimate
+    # giving the denser two thirds of the population peaks more influence.
+    pairs = np.array(links)
+    lens = np.linalg.norm(np.asarray(nodes)[pairs[:, 0]] - np.asarray(nodes)[pairs[:, 1]], axis=1)
+    sparse = csr_matrix((lens, pairs.T), shape=(len(nodes), len(nodes)))
+    paths = dijkstra(sparse, directed=False, indices=np.arange(n))[:, :n]
+    stretch = paths / (cdist(nodes[:n], nodes[:n]) + np.eye(n))
+    dense = n * 2 // 3
+    direct = stretch.sum() / (n * (n - 1))
+    centre = stretch[:dense, :dense].sum() / (dense * (dense - 1))
+    return lens.sum() + 282 * max(0, direct - 1.52 + 0.125 * demand, centre - 1.51 + 0.09 * demand)
+
+
+def settle(city, network):
+    """Trim the chosen layout, including free tips and three-way junctions.
+
+    Move a node only when the new catchment retains as much population.
+    Through routes and the total length cannot grow during a move.
+    """
+    links = network["links"]
+    n = len(network["peaks"])
+    pos = np.array(network["nodes"])
+    people = np.array(city["people"])
+    xy, weights = people[:, :2], np.rint(10 * people[:, 2]).astype(np.int64)
+    tree = cKDTree(xy)
+    groups = [[] for _ in pos]
+    cover = np.zeros(len(xy), int)
+    used = []
+    for k, (i, j) in enumerate(links):
+        groups[i].append((k, j))
+        groups[j].append((k, i))
+        used.append(corridor(xy, pos[i], pos[j]))
+        cover[used[-1]] += 1
+
+    def reach(root, options, cells):
+        delta = options - root
+        offsets = cells - root
+        proj = np.clip(
+            (delta @ offsets.T) / np.maximum(1e-14, (delta * delta).sum(1)[:, None]), 0, 1
+        )
+        diff = offsets - proj[:, :, None] * delta[:, None, :]
+        return (diff * diff).sum(2) <= 0.9992
+
+    # The backbone precedes the spurs, so the first two neighbours of a junction
+    # are always the two through tracks.
+    movable = list(range(n, len(pos)))
+    rng = random.Random(157)
+    angle = np.linspace(0, 2 * math.pi, 36, endpoint=False)
+    circle = np.column_stack((np.cos(angle), np.sin(angle)))
+    mix = np.linspace(0.01, 1.0, 34)[:, None]
+    for step in (0.87, 0.48, 0.26, 0.14, 0.071, 0.033, 0.015, 0.006):
+        rng.shuffle(movable)
+        for u in movable:
+            neighbors = groups[u]
+            here = pos[u]
+            roots = pos[[j for _, j in neighbors]]
+            lengths = np.linalg.norm(roots - here, axis=1)
+            if len(roots) == 2 and lengths.sum() - math.dist(*roots) < 0.0001:
+                continue
+            if len(roots) == 1 and lengths[0] < 0.002:
+                continue
+            a = roots.mean(0)
+            if len(roots) > 2:
+                a = np.average(roots, axis=0, weights=1 / np.maximum(0.001, lengths))
+            options = np.vstack(
+                (here, here + (a - here) * mix, here + circle * step, here + circle * (step * 0.38))
+            )
+            spans = np.linalg.norm(options[:, None, :] - roots, axis=2)
+            eligible = (np.abs(options).max(1) < 30.48) & (spans.min(1) > 0.00025)
+            eligible &= spans.sum(1) < lengths.sum() - 1e-7
+            if len(roots) > 2:
+                eligible &= spans[:, :2].sum(1) <= lengths[:2].sum()
+            if not eligible.any():
+                continue
+            eligible[0] = True
+            options, length = options[eligible], spans[eligible].sum(1)
+            for k, _ in neighbors:
+                cover[used[k]] -= 1
+            area = np.array(tree.query_ball_point(here, max(lengths.max(), step) + 1.01), int)
+            area = area[cover[area] == 0]
+            hit = np.zeros((len(options), len(area)), bool)
+            for root in roots:
+                hit |= reach(root, options, xy[area])
+            people_served = hit @ weights[area]
+            length[people_served < people_served[0]] = np.inf
+            pos[u] = options[np.argmin(length)]
+            for k, j in neighbors:
+                used[k] = corridor(xy, pos[u], pos[j])
+                cover[used[k]] += 1
+    network["nodes"] = pos.tolist()
+    return network
+
+
+def design(city):
+    _, chosen = min((route(city, trial) for trial in TRIALS), key=lambda row: row[0])
+    return settle(city, chosen)
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1]) as src:
+        net = design(json.load(src))
+    with open(sys.argv[2], "w") as dst:
+        json.dump(net, dst)
