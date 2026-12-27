@@ -7,7 +7,8 @@ import random
 import sys
 
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csr_matrix, diags, hstack, vstack
 from scipy.sparse.csgraph import dijkstra, floyd_warshall, minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
@@ -152,7 +153,8 @@ def route(city, trial):
     tree = cKDTree(xy)
     core = people[np.linalg.norm(xy, axis=1) < 10, 2].sum() / 1e6
     total = people[:, 2].sum() / 1e6
-    spread = weights[np.linalg.norm(xy, axis=1) > 20].sum()
+    # Once half the population is outside, the centre poorly predicts total demand.
+    spread = min(.5, weights[np.linalg.norm(xy, axis=1) > 20].sum())
     # Outlying peaks of much smaller size can be satellites of a single core.
     fringe = sum(weights[i].sum() for i in tree.query_ball_point(p[-12:], 2))
     isolated = np.clip((0.033 - fringe) / 0.019, 0, 1) * np.clip((core - 2.1) / 1.8, 0, 1)
@@ -177,7 +179,15 @@ def route(city, trial):
     demand = np.clip(demand - 0.64 * isolated + 0.43 * grouped * np.clip(core - 1, 0.1, 1), 0, 1)
     target = max(target, 0.499 + 0.332 * urban - 0.574 * max(0, spread - 0.233))
     target -= 0.035 * np.clip((1.52 - core) / 0.35, 0, 1)
+    # A compact cluster may be served well by a short real railway.
+    # Compare the busiest three cells per peak with the wider catchment.
+    dense = np.sort(weights)[-3 * len(p):].sum()
+    target = max(target, min(.90, dense / .55), min(.62, 3 * dense))
     demand = max(demand, 0.88 * grouped * np.clip((core - 1.34) / 0.28, 0, 1))
+    # Dispersed population calls for through routes between outer centres.
+    outer = np.clip(2.5 - 10.0 * core / total, 0, 1)
+    demand = max(demand, outer)
+    target = max(target, .525 + .05 * outer)
     points = list(p)
     links = []
     bends = []
@@ -478,9 +488,146 @@ def settle(city, network):
     return network
 
 
+def footprint(nodes, links, xy):
+    samples = []
+    for i, j in links:
+        a, b = nodes[i], nodes[j]
+        n = max(2, int(math.dist(a, b) / .05) + 1)
+        samples.append(np.linspace(a, b, n))
+    return cKDTree(np.vstack(samples)).query(xy)[0] <= 1.
+
+
+def shorten(city, net):
+    """Keep all terminal routes intact. Optimise optional access tracks together."""
+    people = np.asarray(city['people'], float)
+    points, weights = people[:, :2], np.rint(people[:, 2] * 10).astype(np.int64)
+    x = np.asarray(net['nodes'])
+    deg = np.bincount(np.ravel(net['links']), minlength=len(x))
+    leaves = set(np.flatnonzero(deg == 1)) - set(net['peaks'])
+    if not leaves:
+        return net
+    trunk, old = [], []
+    for a, b in net['links']:
+        if a in leaves or b in leaves:
+            old.append((b, a) if a in leaves else (a, b))
+        else:
+            trunk.append((a, b))
+    covered = footprint(x, trunk, points)
+    served = footprint(x, old, points) & ~covered
+    goal = weights[served].sum()
+    if goal <= 0:
+        return net
+    xy, pop = points[~covered], weights[~covered]
+    roots = sorted({i for link in trunk for i in link})
+    if len(roots) < 3 or any(i not in roots for i, _ in old):
+        return net
+    root_tree = cKDTree(x[roots])
+    tree = cKDTree(xy)
+    base = sum(math.dist(x[a], x[b]) for a, b in old)
+    start, end = x[np.array(trunk)].transpose(1, 0, 2)
+    axis = end - start
+    den = np.maximum(1e-12, (axis * axis).sum(1))
+    midtree = cKDTree((start + end) / 2)
+    options = {}
+
+    def propose(f, a, b):
+        good = np.max(abs(b), axis=1) <= 30.49
+        length = np.linalg.norm(b - a, axis=1)
+        good &= (length > 1.e-5) & (length <= 12.)
+        delta = b - a
+        for i, indices in zip(np.flatnonzero(good), tree.query_ball_point(
+                ((a + b) / 2)[good], 1.001 + length[good] / 2, return_sorted=True)):
+            ids = np.asarray(indices, int)
+            offset = xy[ids] - a[i]
+            t = np.clip(offset @ delta[i] / length[i] ** 2, 0., 1.)
+            diff = offset - delta[i] * t[:, None]
+            hit = tuple(ids[(diff * diff).sum(1) <= .99921])
+            if hit and (hit not in options or length[i] < options[hit][0]):
+                options[hit] = (length[i], int(f[i]), a[i], b[i])
+
+    def join(tips, stop_short):
+        # Project a tip onto all nearby main lines and retain the closest.
+        _, k = midtree.query(tips, k=min(12, len(trunk)))
+        q = tips[:, None] - start[k]
+        t = np.clip((q * axis[k]).sum(2) / den[k], 0., 1.)
+        where = start[k] + t[:, :, None] * axis[k]
+        ii = np.arange(len(tips))
+        jj = ((where - tips[:, None]) ** 2).sum(2).argmin(1)
+        a = where[ii, jj]
+        b = tips
+        if stop_short:
+            b = tips + (a - tips) * (.9996 / np.maximum(1.e-8, np.linalg.norm(a - tips, axis=1)))[:, None]
+        propose(k[ii, jj], a, b)
+        if not stop_short:
+            # A slightly longer line can collect additional cells en route.
+            d, idx = root_tree.query(tips, k=3)
+            keep = (d > np.linalg.norm(a - tips, axis=1)[:, None] + .0001) & (d <= d[:, :1] + 1.)
+            idx = np.asarray(roots)[idx[keep]]
+            propose(-idx - 1, x[idx], tips[np.where(keep)[0]])
+
+    a, b = np.array(old).T
+    propose(-a - 1, x[a], x[b])
+    hot = xy[np.argsort(-pop)[:1900]]
+    join(hot, True)
+    i, j = cKDTree(hot).query_pairs(1.999, output_type='ndarray').T
+    half = (hot[i] - hot[j]) / 2
+    mid = (hot[i] + hot[j]) / 2
+    normal = np.column_stack((-half[:, 1], half[:, 0]))
+    step = normal * np.sqrt(.9992 / np.maximum(1e-12, (half * half).sum(1)) - 1)[:, None]
+    if len(i):
+        join(np.vstack([mid + step, mid - step]), False)
+
+    # Each cell's population counts once, even under overlapping lines.
+    keep = [(c, v) for c, v in options.items() if pop[list(c)].sum() > goal / base * .18 * v[0]]
+    if not keep:
+        return net
+    cells, line = zip(*keep)
+    rows = np.concatenate(cells)
+    ids, row = np.unique(rows, return_inverse=True)
+    cost = np.array([v[0] for v in line])
+    n, m = len(cost), len(ids)
+    if pop[ids].sum() < goal:
+        return net
+    col = np.repeat(np.arange(n), [len(c) for c in cells])
+    matrix = csr_matrix((np.ones(len(rows)), (row, col)), shape=(m, n))
+    A = vstack([hstack([matrix, -diags(np.ones(m))]), csr_matrix(np.r_[np.zeros(n), pop[ids]])])
+    sol = milp(np.r_[cost, np.zeros(m)], integrality=np.r_[np.ones(n), np.zeros(m)],
+               bounds=Bounds(0, 1), constraints=LinearConstraint(A, np.r_[np.zeros(m), goal], np.inf),
+               options={'node_limit': 12, 'mip_rel_gap': .002})
+    if sol.x is None or sol.fun >= base:
+        return net
+    # Split each main line at its new junctions, in order along the track.
+    nodes = x[roots].tolist()
+    ix = {r: k for k, r in enumerate(roots)}
+    paths = [[] for _ in trunk]
+    links = []
+    for k in np.flatnonzero(sol.x[:n] > .5):
+        _, f, a, b = line[k]
+        if f < 0:
+            u = ix[-1 - f]
+        else:
+            i, j = trunk[f]
+            t = (a - start[f]) @ axis[f] / den[f]
+            if t < 1.e-7 or t > 1. - 1.e-7:
+                u = ix[i if t < .5 else j]
+            else:
+                u = len(nodes)
+                nodes.append(a.tolist())
+                paths[f].append((t, u))
+        links.append([u, len(nodes)])
+        nodes.append(b.tolist())
+    for (i, j), path in zip(trunk, paths):
+        ids = [ix[i]] + [u for _, u in sorted(path)] + [ix[j]]
+        links.extend([a, b] for a, b in zip(ids, ids[1:]))
+    new = footprint(np.array(nodes), links, points)
+    if weights[new].sum() < weights[covered].sum() + goal:
+        return net
+    return dict(nodes=nodes, links=links, peaks=[ix[i] for i in net['peaks']])
+
+
 def design(city):
     _, chosen = min((route(city, trial) for trial in TRIALS), key=lambda row: row[0])
-    return settle(city, chosen)
+    return shorten(city, settle(city, chosen))
 
 
 if __name__ == "__main__":
