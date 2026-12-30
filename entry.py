@@ -7,7 +7,7 @@ import random
 import sys
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.optimize import minimize, Bounds, LinearConstraint, milp
 from scipy.sparse import csr_matrix, diags, hstack, vstack
 from scipy.sparse.csgraph import dijkstra, floyd_warshall, minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
@@ -497,7 +497,7 @@ def footprint(nodes, links, xy):
     return cKDTree(np.vstack(samples)).query(xy)[0] <= 1.
 
 
-def shorten(city, net):
+def shorten(city, net, ratio=0.):
     """Keep all terminal routes intact. Optimise optional access tracks together."""
     people = np.asarray(city['people'], float)
     points, weights = people[:, :2], np.rint(people[:, 2] * 10).astype(np.int64)
@@ -514,7 +514,7 @@ def shorten(city, net):
             trunk.append((a, b))
     covered = footprint(x, trunk, points)
     served = footprint(x, old, points) & ~covered
-    goal = weights[served].sum()
+    goal = math.ceil(weights[served].sum() * (1 - ratio))
     if goal <= 0:
         return net
     xy, pop = points[~covered], weights[~covered]
@@ -625,13 +625,232 @@ def shorten(city, net):
     return dict(nodes=nodes, links=links, peaks=[ix[i] for i in net['peaks']])
 
 
+def rebalance(city, net):
+    """Preserve more of the access budget where demand is spread among many cells."""
+    people = np.asarray(city['people'], float)
+    pop = people[:, 2]
+    weights = pop / pop.sum()
+    fringe = weights[np.linalg.norm(people[:, :2], axis=1) > 20].sum()
+    broad = np.clip((7 - pop.sum() / 1.0e6) / 2.8, 0, 1)
+    broad *= np.clip(min(fringe - 0.16, 0.52 - fringe) / 0.14, 0, 1)
+    distance, _ = cKDTree(city['peaks']).query(people[:, :2])
+    core = np.clip((weights[distance < 1].sum() - 0.23) / 0.06, 0, 1)
+    # The densest cells set a high initial coverage target. Avoid very long
+    # marginal branches when a few cells already serve much of the city.
+    dense = np.sort(weights)[-3 * len(city['peaks']) :].sum()
+    packed = np.clip((dense - 0.29) / 0.14, 0, 1)
+    return shorten(city, net, 0.028 + max(0.098 * broad, 0.12 * core, 0.28 * packed))
+
+
+def forks(city, net):
+    """Share short approaches and keep all passengers inside the original catchment."""
+    from itertools import combinations
+    import networkx as nx
+
+    old = np.array(net['nodes'])
+    at = np.array(net['peaks'])
+    fixed = set(at)
+    graph = nx.Graph()
+    graph.add_edges_from(net['links'])
+    n = len(at)
+    extend = {}
+    joins = []
+    for u in sorted(graph):
+        if u not in fixed and graph.degree(u) < 4:
+            continue
+        options = []
+        for a, b in combinations(sorted(graph[u]), 2):
+            v, w = old[[a, b]] - old[u]
+            dot = v @ w / max(1e-12, math.dist(old[a], old[u]) * math.dist(old[b], old[u]))
+            options.append((dot, a, b))
+        if options:
+            dot, a, b = max(options)
+            if dot > -0.4:
+                extend[u, a] = extend[u, b] = len(old) + len(joins)
+                joins.append(u)
+    if not joins:
+        return net
+    lines = np.array(
+        [(extend.get((i, j), i), extend.get((j, i), j)) for i, j in net['links']]
+        + [(j, len(old) + i) for i, j in enumerate(joins)]
+    )
+    pos = np.vstack((old, old[joins]))
+    left, right = lines.T
+
+    def lens(x):
+        return np.linalg.norm(x[right] - x[left], axis=1)
+
+    # Upper bound on new detours from the original shortest paths.
+    g = nx.Graph()
+    for k, (i, j) in enumerate(lines):
+        g.add_edge(i, j, order=k)
+    original = lens(pos)
+    matrix = csr_matrix((np.maximum(1e-10, original), lines.T), shape=(len(pos), len(pos)))
+    dist, pred = dijkstra(matrix, directed=False, indices=at, return_predecessors=True)
+    direct = cdist(pos[at], pos[at]) + np.eye(n)
+    loads = np.zeros((2, len(lines)))
+    for a in range(n):
+        flow = np.zeros((len(pos), 2))
+        for j, limit in enumerate((n, n * 2 // 3)):
+            if a < limit:
+                flow[at[:limit], j] = 1 / (direct[a, :limit] * limit * (limit - 1))
+        for u in np.argsort(-dist[a], kind='stable'):
+            v = pred[a, u]
+            if v >= 0:
+                loads[:, g[u][v]['order']] += flow[u]
+                flow[v] += flow[u]
+    for u in list(nx.dfs_postorder_nodes(g, at[0])):
+        if u not in fixed and g.degree(u) <= 1:
+            g.remove_node(u)
+    risk = np.zeros(len(lines))
+    for i, j in nx.bridges(g):
+        risk[g[i][j]['order']] = 1
+    # Encourage loops on the terminal backbone while limiting new single points of failure.
+    extra = 0.45 * risk
+    risk = risk - risk @ original / original.sum() - 0.00025
+    pressure = np.vstack((loads, risk / original.sum()))
+    cap = np.array([0.0009, 0.0009, 0.00025])
+
+    def limits(length):
+        return pressure @ (length - original) - cap
+
+    people = np.array(city['people'])
+    xy = people[:, :2]
+    xy = xy[footprint(old, net['links'], xy)]
+    tree = cKDTree(xy)
+    free = np.ones(len(pos), bool)
+    free[at] = False
+    best = original.sum()
+    answer = net
+    for _ in range(3):
+        mid = (pos[left] + pos[right]) / 2
+        nearby = tree.query_ball_point(mid, lens(pos) / 2 + 1.2, return_sorted=True)
+        ei = np.repeat(np.arange(len(lines)), list(map(len, nearby)))
+        ci = np.concatenate(nearby).astype(int)
+        a, b, c = left[ei], right[ei], xy[ci]
+
+        def project(x):
+            v = x[b] - x[a]
+            delta = x[a] - c
+            t = np.clip(-(v * delta).sum(1) / np.maximum(1e-16, (v * v).sum(1)), 0, 1)
+            return t, delta + t[:, None] * v
+
+        _, delta = project(pos)
+        near = np.lexsort((ei, np.linalg.norm(delta, axis=1), ci))
+        use = near[np.r_[True, np.diff(ci[near]) != 0]]
+        a, b, c = a[use], b[use], c[use]
+        x = pos.copy()
+        j = np.concatenate((right, left, a, b))
+
+        def objective(vec):
+            x[free] = vec.reshape(-1, 2)
+            span = x[right] - x[left]
+            length = np.sqrt((span * span).sum(1) + 1e-9)
+            over = np.maximum(0.0, limits(length))
+            slope = 1 + extra + (penalty * over) @ pressure
+            unit = span * (slope / length)[:, None]
+            t, d = project(x)
+            dist = np.sqrt((d * d).sum(1) + 1e-16)
+            away = np.maximum(0.0, dist - 0.9995)
+            shift = d * (mu * away / dist)[:, None]
+            g = np.vstack((unit, -unit, (1 - t[:, None]) * shift, t[:, None] * shift))
+            grad = np.column_stack([np.bincount(j, weights=h, minlength=len(x)) for h in g.T])
+            return length.sum() + extra @ length + 0.5 * (
+                penalty * (over @ over) + mu * (away @ away)
+            ), grad[free].ravel()
+
+        for mu, penalty, nit in [
+            (32, 1.0e5, 120),
+            (400, 3.0e5, 175),
+            (40000, 2.0e6, 240),
+            (120000, 2.0e7, 180),
+        ]:
+            res = minimize(
+                objective,
+                x[free].ravel(),
+                method='L-BFGS-B',
+                jac=True,
+                options=dict(maxiter=nit, ftol=1e-12, maxcor=7),
+            )
+            x[free] = res.x.reshape(-1, 2)
+        # Undo moves along a corridor if any assigned cell loses service.
+        for _ in range(4):
+            missing = np.linalg.norm(project(x)[1], axis=1) > 1.0
+            if not missing.any():
+                break
+            anchors = np.r_[a[missing], b[missing]]
+            x[anchors] = pos[anchors]
+
+        # Restore insignificant new junctions to their original ends.
+        ids = np.arange(len(x))
+        for k, u in enumerate(joins, len(old)):
+            if math.dist(x[u], x[k]) < 1e-4:
+                ids[k] = u
+        x = x[ids]
+        new = lens(x)
+        if np.max(abs(x)) > 30.495 or new.sum() >= best or max(limits(new)) > 0.0007:
+            break
+        used, remap = np.unique(ids, return_inverse=True)
+        pairs = remap[lines]
+        pairs = pairs[pairs[:, 0] != pairs[:, 1]]
+        if not footprint(x[used], pairs, xy).all():
+            break
+        best = new.sum()
+        answer = dict(nodes=x[used].tolist(), links=pairs.tolist(), peaks=remap[at].tolist())
+        pos = x
+    return answer
+
+
+def merge_junctions(city, net):
+    """Merge switches less than one metre apart if service stays intact."""
+    import networkx as nx
+
+    nodes = np.asarray(net['nodes'])
+    links = np.asarray(net['links'])
+    peaks = set(net['peaks'])
+    dist = np.linalg.norm(nodes[links[:, 0]] - nodes[links[:, 1]], axis=1)
+    xy = np.asarray(city['people'])[:, :2]
+    xy = xy[footprint(nodes, links, xy)]
+    for limit in (0.001, 0.00035, 0.0001):
+        near = nx.Graph()
+        near.add_edges_from(links[dist < limit])
+        if not near:
+            break
+        ids = np.arange(len(nodes))
+        x = nodes.copy()
+        for group in nx.connected_components(near):
+            fixed = peaks.intersection(group)
+            if len(fixed) > 1:
+                continue
+            head = min(fixed or group)
+            if not fixed:
+                x[head] = nodes[sorted(group)].mean(0)
+            ids[list(group)] = head
+        keep, remap = np.unique(ids, return_inverse=True)
+        edges = remap[links]
+        edges = edges[edges[:, 0] != edges[:, 1]]
+        if len({tuple(sorted(pair)) for pair in edges}) != len(edges):
+            continue
+        if footprint(x[keep], edges, xy).all():
+            return dict(
+                nodes=x[keep].tolist(), links=edges.tolist(), peaks=remap[net['peaks']].tolist()
+            )
+    return net
+
+
+def layout(city, net):
+    first = merge_junctions(city, forks(city, net))
+    return merge_junctions(city, forks(city, first))
+
+
 def design(city):
     _, chosen = min((route(city, trial) for trial in TRIALS), key=lambda row: row[0])
-    return shorten(city, settle(city, chosen))
+    net = shorten(city, settle(city, chosen))
+    return layout(city, rebalance(city, net))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     with open(sys.argv[1]) as src:
         net = design(json.load(src))
-    with open(sys.argv[2], "w") as dst:
+    with open(sys.argv[2], 'w') as dst:
         json.dump(net, dst)
